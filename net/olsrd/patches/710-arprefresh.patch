@@ -1,0 +1,159 @@
+From 375fadd709d53b5abd3f089fae26e2cbdc5cd109 Mon Sep 17 00:00:00 2001
+From: Thomas Huehn <thomas.huehn@hs-nordhausen.de>
+Date: Sun, 27 Dec 2026 14:26:01 +0100
+Subject: [PATCH] arprefresh: drain bounded batches on socket readiness
+
+Process at most 16 frames per poll and keep the latest MAC for each
+interface and address. A failed ARP update must not disable later
+refreshes. Unregister the socket on shutdown.
+
+Upstream-Status: Pending [local development, not submitted]
+---
+
+--- a/lib/arprefresh/src/olsrd_arprefresh.c
++++ b/lib/arprefresh/src/olsrd_arprefresh.c
+@@ -52,6 +52,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <stddef.h>
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+@@ -73,8 +74,6 @@
+ #include "olsr.h"
+ #include "builddata.h"
+ 
+-#undef ARPREFRESH_DEBUG
+-
+ #define PLUGIN_TITLE             "OLSRD arprefresh plugin"
+ #define PLUGIN_INTERFACE_VERSION 5
+ 
+@@ -116,51 +115,67 @@ static const int arprefresh_portnum = 69
+  * called from olsrd main thread
+  */
+ static void
+-olsr_arp_event(void *foo __attribute__ ((unused)))
++olsr_arp_event(int fd, void *data __attribute__ ((unused)), unsigned int flags __attribute__ ((unused)))
+ {
+-  if (0 <= arprefresh_sockfd) {
++  /* Bound work per scheduler pass, even on a busy interface. */
++  struct {
++    int ifindex;
++    arprefresh_buf packet;
++  } batch[16];
++  size_t count = 0, i, n;
++
++  for (n = 0; n < ARRAYSIZE(batch); n++) {
+     arprefresh_buf buf;
+     struct sockaddr_ll from;
+     socklen_t fromlen = sizeof(from);
++    ssize_t size = recvfrom(fd, &buf, sizeof(buf), 0, (struct sockaddr *)&from, &fromlen);
+ 
+-    /*
+-     * Grab a single snapshot on the packet socket. This only works
+-     * if not too much IP traffic is currently flowing through.
+-     */
+-    ssize_t size = recvfrom(arprefresh_sockfd, &buf, sizeof(buf),
+-                            MSG_TRUNC, (struct sockaddr *)&from,
+-                            &fromlen);
+-
+-    if (0 <= size && size >= (ssize_t) sizeof(buf)) {
+-      union {
+-        struct arpreq arp;
+-        struct sockaddr_in in_pa;
+-        struct sockaddr_in6 in_pa6;
+-      } req;
+-
+-      memset(&req, 0, sizeof(req));
+-      req.in_pa.sin_family = AF_INET;
+-      memcpy(&req.in_pa.sin_addr, &buf.ip.saddr, sizeof(buf.ip.saddr));
+-      req.arp.arp_ha.sa_family = AF_LOCAL;
+-      memcpy(&req.arp.arp_ha.sa_data, &buf.eth.h_source, sizeof(buf.eth.h_source));
+-      req.arp.arp_flags = ATF_COM;
+-      if_indextoname(from.sll_ifindex, req.arp.arp_dev);
+-#ifdef ARPREFRESH_DEBUG
+-      {
+-        int i;
+-        OLSR_PRINTF(0, "Refresh on %s, %s=", req.arp.arp_dev, inet_ntoa(*((struct in_addr *)&buf.ip.saddr)));
+-        for (i = 0; i < (ssize_t) sizeof(buf.eth.h_source); i++) {
+-          OLSR_PRINTF(0, "%02x%s", ((unsigned char *)&buf.eth.h_source)[i],
+-                      i < (ssize_t) sizeof(buf.eth.h_source) - 1 ? ":" : "\n");
+-        }
++    if (size < 0) {
++      int cause = errno;
++      if (cause == EAGAIN || cause == EINTR) {
++        break;
+       }
+-#endif /* ARPREFRESH_DEBUG */
+-      if (ioctl(arprefresh_sockfd, SIOCSARP, &req) < 0) {
+-        OLSR_PRINTF(1, "*** ARPREFRESH: SIOCSARP: %s\n", strerror(errno));
+-        close(arprefresh_sockfd);
++      OLSR_PRINTF(1, "*** ARPREFRESH: recvfrom: %s\n", strerror(cause));
++      if (cause == EBADF || cause == ENOTSOCK) {
++        remove_olsr_socket(fd, &olsr_arp_event, NULL);
+         arprefresh_sockfd = -1;
+         return;
+       }
++      break;
++    }
++    if (size < (ssize_t)sizeof(buf) || fromlen < offsetof(struct sockaddr_ll, sll_addr)) {
++      continue;
++    }
++    for (i = 0; i < count; i++) {
++      if (batch[i].ifindex == from.sll_ifindex && batch[i].packet.ip.saddr == buf.ip.saddr) {
++        break;
++      }
++    }
++    batch[i].ifindex = from.sll_ifindex;
++    batch[i].packet = buf;
++    if (i == count) {
++      count++;
++    }
++  }
++
++  for (i = 0; i < count; i++) {
++    const arprefresh_buf *buf = &batch[i].packet;
++    struct arpreq req;
++    struct sockaddr_in addr;
++
++    memset(&req, 0, sizeof(req));
++    if (!if_indextoname(batch[i].ifindex, req.arp_dev)) {
++      continue;
++    }
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_addr.s_addr = buf->ip.saddr;
++    memcpy(&req.arp_pa, &addr, sizeof(addr));
++    req.arp_ha.sa_family = AF_LOCAL;
++    memcpy(req.arp_ha.sa_data, buf->eth.h_source, sizeof(buf->eth.h_source));
++    req.arp_flags = ATF_COM;
++    if (ioctl(fd, SIOCSARP, &req) < 0) {
++      OLSR_PRINTF(1, "*** ARPREFRESH: SIOCSARP: %s\n", strerror(errno));
+     }
+   }
+ }
+@@ -205,10 +220,14 @@ olsrd_plugin_init(void)
+         && 0 <= fcntl(arprefresh_sockfd, F_SETFL, flags | O_NONBLOCK)
+         && 0 <= setsockopt(arprefresh_sockfd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter))) {
+       /* Register the ARP refresh event */
+-      olsr_start_timer(2 * MSEC_PER_SEC, 0, OLSR_TIMER_PERIODIC, &olsr_arp_event, NULL, 0);
++      add_olsr_socket(arprefresh_sockfd, &olsr_arp_event, NULL, NULL, SP_PR_READ);
+       ret = 1;
+     } else {
+       OLSR_PRINTF(1, "*** ARPREFRESH: Cannot create non-blocking filtering packet socket: %s\n", strerror(errno));
++      if (arprefresh_sockfd >= 0) {
++        close(arprefresh_sockfd);
++        arprefresh_sockfd = -1;
++      }
+     }
+   } else {
+     OLSR_PRINTF(1, "*** ARPREFRESH: IPv6 not supported\n");
+@@ -237,6 +256,7 @@ static void
+ my_fini(void)
+ {
+   if (0 <= arprefresh_sockfd) {
++    remove_olsr_socket(arprefresh_sockfd, &olsr_arp_event, NULL);
+     close(arprefresh_sockfd);
+     arprefresh_sockfd = -1;
+   }
