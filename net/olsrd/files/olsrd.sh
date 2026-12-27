@@ -693,8 +693,6 @@ olsrd_write_config() {
 	config_foreach olsrd_write_interface_defaults InterfaceDefaults
 	config_foreach olsrd_write_interface Interface
 	echo
-
-	return 0
 }
 
 get_wan_ifnames()
@@ -817,6 +815,7 @@ olsrd_setup_smartgw_rules() {
 }
 
 olsrd_generate_config() {
+	local tmp dest
 	UCI_CONF_NAME="$1"
 	SYSTEM_HOSTNAME=
 	SYSTEM_LAT=
@@ -834,19 +833,26 @@ olsrd_generate_config() {
 
 	. /lib/functions/network.sh
 
-	config_load $UCI_CONF_NAME
+	config_load "$UCI_CONF_NAME" || { reset_cb; return 1; }
 	reset_cb
 
 	OLSRD_CONFIG_FILE=
 	config_foreach olsrd_find_config_file olsrd
 
-	if [ -z "$OLSRD_CONFIG_FILE" ]; then
-		mkdir -p -- /var/etc/
-		olsrd_write_config > /var/etc/$UCI_CONF_NAME.conf || return 1
-		if [ "$INTERFACES_COUNT" -gt 0 -a "$OLSRD_COUNT" -gt 0 ]; then
-			OLSRD_CONFIG_FILE=/var/etc/$UCI_CONF_NAME.conf
-		fi
+	if [ -n "$OLSRD_CONFIG_FILE" ]; then
+		[ -f "$OLSRD_CONFIG_FILE" ] && [ -r "$OLSRD_CONFIG_FILE" ] && [ -s "$OLSRD_CONFIG_FILE" ]
+		return $?
 	fi
 
-	[ -z "$OLSRD_CONFIG_FILE" ] && return 1
+	mkdir -p -- /var/etc/ || return 1
+	dest="/var/etc/$UCI_CONF_NAME.conf"
+	tmp="$(mktemp "$dest.XXXXXX")" || return 1
+	if olsrd_write_config > "$tmp" && [ -s "$tmp" ] &&
+	   [ "$OLSRD_COUNT" -gt 0 ] && [ "$INTERFACES_COUNT" -gt 0 ] &&
+	   mv -f "$tmp" "$dest"; then
+		OLSRD_CONFIG_FILE="$dest"
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
 }
