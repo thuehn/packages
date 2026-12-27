@@ -1,0 +1,30 @@
+From 14480d50385a1f3b1b9eec1624dd965efbd07796 Mon Sep 17 00:00:00 2001
+From: Adam Bedard <adambedard@gmail.com>
+Date: Mon, 23 Nov 2026 04:10:55 -0500
+Subject: [PATCH] tc: ignore TC border flags outside the address length
+
+Apply the upstream TC border validation to the packaged revision.
+
+Upstream-Status: Backport [https://github.com/OLSR/olsrd/commit/14480d50385a1f3b1b9eec1624dd965efbd07796]
+---
+
+--- a/src/tc_set.c
++++ b/src/tc_set.c
+@@ -732,6 +732,17 @@ olsr_calculate_tc_border(uint8_t lower_b
+   if (lower_border == 0 && upper_border == 0) {
+     return 0;
+   }
++
++  /*
++   * A border flag is either 0xff or a bit position between 1 and the
++   * address length in bits. Anything else would index outside the
++   * border ip below, so ignore the borders of this message.
++   */
++  if ((lower_border != 0xff && (lower_border == 0 || lower_border > olsr_cnf->ipsize * 8))
++      || (upper_border != 0xff && (upper_border == 0 || upper_border > olsr_cnf->ipsize * 8))) {
++    return 0;
++  }
++
+   if (lower_border == 0xff) {
+     memset(lower_border_ip, 0, sizeof(*lower_border_ip));
+   } else {
