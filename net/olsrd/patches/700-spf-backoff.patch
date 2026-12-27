@@ -1,0 +1,51 @@
+From df5bdf6f8689f71e2be0877c6470cb6aa4bedfb6 Mon Sep 17 00:00:00 2001
+From: Thomas Huehn <thomas.huehn@hs-nordhausen.de>
+Date: Sun, 27 Dec 2026 14:22:46 +0100
+Subject: [PATCH] spf: run one deferred calculation after backoff
+
+olsr_process_changes clears its flags even if SPF was rate limited.
+Remember a pending calculation until the timer fires or a forced run
+consumes it. Leave an idle timer expiry alone.
+
+Upstream-Status: Pending [local development, not submitted]
+---
+
+--- a/src/olsr_spf.c
++++ b/src/olsr_spf.c
+@@ -78,6 +78,7 @@
+ #endif /* SPF_PROFILING */
+ 
+ struct timer_entry *spf_backoff_timer = NULL;
++static bool spf_pending;
+ 
+ /*
+  * olsrd_avl_comp_etx
+@@ -315,6 +316,9 @@ static void
+ olsr_expire_spf_backoff(void *context __attribute__ ((unused)))
+ {
+   spf_backoff_timer = NULL;
++  if (spf_pending) {
++    olsr_calculate_routing_table(false);
++  }
+ }
+ 
+ #ifdef SPF_PROFILING
+@@ -345,15 +349,17 @@ olsr_calculate_routing_table(bool force)
+   struct link_entry *link;
+   int path_count = 0;
+ 
+-  /* We are done if our backoff timer is running */
++  /* Coalesce requests until the current backoff expires. */
+   if (!force) {
+     if (spf_backoff_timer) {
++      spf_pending = true;
+       return;
+     }
+ 
+     /* start new backoff timer */
+     spf_backoff_timer = olsr_start_timer(1000, 5, OLSR_TIMER_ONESHOT, &olsr_expire_spf_backoff, NULL, 0);
+   }
++  spf_pending = false;
+ 
+ #ifdef SPF_PROFILING
+   clock_gettime(CLOCK_MONOTONIC, &t1);

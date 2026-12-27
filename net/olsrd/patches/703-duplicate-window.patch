@@ -1,0 +1,36 @@
+From 04ccf09cf77b40696b9fe011fb9bc7d0b494865a Mon Sep 17 00:00:00 2001
+From: Thomas Huehn <thomas.huehn@hs-nordhausen.de>
+Date: Sun, 27 Dec 2026 14:23:34 +0100
+Subject: [PATCH] duplicates: record the first sequence and refresh across clock wrap
+
+Mark the first accepted sequence in the bitmap just like a restart.
+Each reception extends the same lifetime, so assign its deadline
+without comparing wrapping absolute times.
+
+Upstream-Status: Pending [local development, not submitted]
+---
+
+--- a/src/duplicate_set.c
++++ b/src/duplicate_set.c
+@@ -84,7 +84,7 @@ olsr_create_duplicate_entry(void *ip, ui
+     entry->seqnr = seqnr;
+     entry->out_of_bounds_counter = 0;
+     entry->olsrd_avl.key = &entry->ip;
+-    entry->array = 0;
++    entry->array = 1;
+   }
+   return entry;
+ }
+@@ -154,10 +154,8 @@ olsr_message_is_duplicate(union olsr_mes
+   }
+ 
+ 
+-  // update timestamp
+-  if (valid_until > entry->valid_until) {
+-    entry->valid_until = valid_until;
+-  }
++  /* The lifetime is fixed, but the absolute timestamp can wrap. */
++  entry->valid_until = valid_until;
+ 
+   diff = olsr_seqno_diff(seqnr, entry->seqnr);
+   if (diff < -31 || diff > DUP_SEQNR_DIFF_HIGH_LIMIT) {

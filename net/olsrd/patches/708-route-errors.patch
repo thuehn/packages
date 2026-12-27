@@ -1,0 +1,133 @@
+From 14bce0fe9a04b2fc45678f6171bc7bc15db89443 Mon Sep 17 00:00:00 2001
+From: Thomas Huehn <thomas.huehn@hs-nordhausen.de>
+Date: Sun, 27 Dec 2026 14:24:58 +0100
+Subject: [PATCH] routes: log the kernel error returned by netlink
+
+Use positive reply codes for the diagnostic, preserving errno across
+logging for local failures. Do not feed a local errno into the kernel
+reply recovery logic.
+
+Upstream-Status: Pending [local development, not submitted]
+---
+
+--- a/src/linux/kernel_routes_nl.c
++++ b/src/linux/kernel_routes_nl.c
+@@ -234,7 +234,9 @@ olsr_netlink_send(struct nlmsghdr *nl_hd
+   iov.iov_len = nl_hdr->nlmsg_len;
+   ret = sendmsg(olsr_cnf->rtnl_s, &msg, 0);
+   if (ret <= 0) {
+-    olsr_syslog(OLSR_LOG_ERR, "Cannot send data to netlink socket (%d: %s)", errno, strerror(errno));
++    int cause = ret < 0 ? errno : EIO;
++    olsr_syslog(OLSR_LOG_ERR, "Cannot send data to netlink socket (%d: %s)", cause, strerror(cause));
++    errno = cause;
+     return -1;
+   }
+ 
+@@ -242,13 +244,16 @@ olsr_netlink_send(struct nlmsghdr *nl_hd
+   iov.iov_len = sizeof(rcvbuf);
+   ret = recvmsg(olsr_cnf->rtnl_s, &msg, 0);
+   if (ret <= 0) {
+-    olsr_syslog(OLSR_LOG_ERR, "Error while reading answer to netlink message (%d: %s)", errno, strerror(errno));
++    int cause = ret < 0 ? errno : EIO;
++    olsr_syslog(OLSR_LOG_ERR, "Error while reading answer to netlink message (%d: %s)", cause, strerror(cause));
++    errno = cause;
+     return -1;
+   }
+ 
+   h = (struct nlmsghdr *)ARM_NOWARN_ALIGN(rcvbuf);
+   if (!NLMSG_OK(h, (unsigned int)ret)) {
+     olsr_syslog(OLSR_LOG_ERR, "Received netlink message was malformed (ret=%d, %u)", ret, h->nlmsg_len);
++    errno = EPROTO;
+     return -1;
+   }
+ 
+@@ -256,11 +261,13 @@ olsr_netlink_send(struct nlmsghdr *nl_hd
+     olsr_syslog(OLSR_LOG_INFO,
+         "Received unknown netlink response: %u bytes, type %u (not %u) with seqnr %u and flags %u from %u",
+         h->nlmsg_len, h->nlmsg_type, NLMSG_ERROR, h->nlmsg_seq, h->nlmsg_flags, h->nlmsg_pid);
++    errno = EPROTO;
+     return -1;
+   }
+   if (NLMSG_LENGTH(sizeof(struct nlmsgerr)) > h->nlmsg_len) {
+     olsr_syslog(OLSR_LOG_INFO,"Received invalid netlink message size %lu != %u",
+         (unsigned long int)sizeof(struct nlmsgerr), h->nlmsg_len);
++    errno = EPROTO;
+     return -1;
+   }
+ 
+@@ -447,19 +454,13 @@ int olsr_new_netlink_route(unsigned char
+ 
+   err = olsr_netlink_send(&req.n);
+   if (err) {
+-      struct ipaddr_str buf;
+-    if (gw) {
+-      olsr_syslog(OLSR_LOG_ERR, ". error: %s route to %s via %s dev %s onlink (%s %d)",
+-          set ? "add" : "del",
+-          olsr_ip_prefix_to_string(dst), olsr_ip_to_string(&buf, gw),
+-          if_ifwithindex_name(if_index), strerror(errno), errno);
+-    }
+-    else {
+-      olsr_syslog(OLSR_LOG_ERR, ". error: %s route to %s via %s dev %s onlink (%s %d)",
+-          set ? "add" : "del",
+-          olsr_ip_prefix_to_string(dst), olsr_ip_to_string(&buf, &dst->prefix), if_ifwithindex_name(if_index),
+-          strerror(errno), errno);
+-    }
++    struct ipaddr_str buf;
++    int cause = err > 0 ? err : errno;
++    olsr_syslog(OLSR_LOG_ERR, ". error: %s route to %s via %s dev %s onlink (%s %d)",
++        set ? "add" : "del", olsr_ip_prefix_to_string(dst),
++        olsr_ip_to_string(&buf, gw ? gw : &dst->prefix), if_ifwithindex_name(if_index),
++        strerror(cause), cause);
++    errno = cause;
+   }
+ 
+   return err;
+@@ -505,7 +506,7 @@ static int olsr_os_process_rt_entry(unsi
+   const struct rt_nexthop *nexthop;
+   union olsr_ip_addr *src;
+   bool hostRoute;
+-  int err;
++  int err, saved_errno;
+ 
+   /* calculate metric */
+   if (FIBM_FLAT == olsr_cnf->fib_metric) {
+@@ -561,7 +562,9 @@ static int olsr_os_process_rt_entry(unsi
+       err = olsr_new_netlink_route(af_family, table, RTNH_F_ONLINK, RT_SCOPE_UNIVERSE, nexthop->iif_index, metric, olsr_cnf->rt_proto,
+           src, hostRoute ? NULL : &nexthop->gateway, &rt->rt_dst, set, false, false);
+     }
++    saved_errno = errno;
+     olsr_syslog(OLSR_LOG_ERR, ". %s (%d)", err == 0 ? "successful" : "failed", err);
++    errno = saved_errno;
+   }
+ 
+   /* report success on "No such process" (3) */
+@@ -602,7 +605,9 @@ static int olsr_os_process_rt_entry(unsi
+       err = olsr_new_netlink_route(af_family, table, RTNH_F_ONLINK, RT_SCOPE_UNIVERSE, nexthop->iif_index, metric, olsr_cnf->rt_proto,
+           src, &nexthop->gateway, &rt->rt_dst, set, false, false);
+     }
++    saved_errno = errno;
+     olsr_syslog(OLSR_LOG_ERR, ". %s (%d)", err == 0 ? "successful" : "failed", err);
++    errno = saved_errno;
+   }
+ 
+   return err;
+--- a/src/process_routes.c
++++ b/src/process_routes.c
+@@ -171,7 +171,7 @@ olsr_delete_kernel_route(struct rt_entry
+     int16_t error = olsr_cnf->ip_version == AF_INET ? olsr_delroute_function(rt) : olsr_delroute6_function(rt);
+ 
+     if (error != 0) {
+-      const char *const err_msg = strerror(errno);
++      const char *const err_msg = strerror(error > 0 ? error : errno);
+       const char *const routestr = olsr_rt_to_string(rt);
+       OLSR_PRINTF(1, "KERN: ERROR deleting %s: %s\n", routestr, err_msg);
+ 
+@@ -209,7 +209,7 @@ olsr_add_kernel_route(struct rt_entry *r
+     int16_t error = (olsr_cnf->ip_version == AF_INET) ? olsr_addroute_function(rt) : olsr_addroute6_function(rt);
+ 
+     if (error != 0) {
+-      const char *const err_msg = strerror(errno);
++      const char *const err_msg = strerror(error > 0 ? error : errno);
+       const char *const routestr = olsr_rtp_to_string(rt->rt_best);
+       OLSR_PRINTF(1, "KERN: ERROR adding %s: %s\n", routestr, err_msg);
+ 

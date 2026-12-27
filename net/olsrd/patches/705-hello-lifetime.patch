@@ -1,0 +1,74 @@
+From 595b0f40c5be8ab7f4f37fd5f24338d338514214 Mon Sep 17 00:00:00 2001
+From: Thomas Huehn <thomas.huehn@hs-nordhausen.de>
+Date: Sun, 27 Dec 2026 14:24:21 +0100
+Subject: [PATCH] hello: expire two-hop relations on timeout or withdrawal
+
+Arm the timer on the first observation. Remove only the relationship
+through the reporting neighbor, and retain it if another address for
+the same node is still advertised as symmetric.
+
+Upstream-Status: Pending [local development, not submitted]
+---
+
+--- a/src/neighbor_table.c
++++ b/src/neighbor_table.c
+@@ -356,7 +356,7 @@ update_neighbor_status(struct neighbor_e
+ }
+ 
+ /**
+- * Callback for the nbr2_list timer.
++ * Expire a withdrawn or timed-out relation. olsr_del_nbr2_list stops the timer.
+  */
+ void
+ olsr_expire_nbr2_list(void *context)
+@@ -366,7 +366,6 @@ olsr_expire_nbr2_list(void *context)
+   struct neighbor_2_entry *nbr2;
+ 
+   nbr2_list = (struct neighbor_2_list_entry *)context;
+-  nbr2_list->nbr2_list_timer = NULL;
+ 
+   nbr = nbr2_list->nbr2_nbr;
+   nbr2 = nbr2_list->neighbor_2;
+--- a/src/process_package.c
++++ b/src/process_package.c
+@@ -167,7 +167,29 @@ process_message_neighbors(struct neighbo
+     }
+   }
+ 
+-  /* Separate, second pass for link quality OLSR */
++  /* Resolve all MID aliases before acting on a withdrawal. */
++  for (message_neighbors = message->neighbors; message_neighbors; message_neighbors = message_neighbors->next) {
++    struct neighbor_2_list_entry *relation;
++    struct hello_neighbor *other;
++
++    if (message_neighbors->status != NOT_NEIGH) {
++      continue;
++    }
++    relation = olsr_lookup_my_neighbors(neighbor, &message_neighbors->address);
++    if (!relation) {
++      continue;
++    }
++    for (other = message->neighbors; other; other = other->next) {
++      if ((other->status == SYM_NEIGH || other->status == MPR_NEIGH) &&
++          ipequal(&other->address, &message_neighbors->address)) {
++        break;
++      }
++    }
++    if (!other) {
++      olsr_expire_nbr2_list(relation);
++    }
++  }
++
+   /* Separate, second and third pass for link quality OLSR */
+ 
+   if (olsr_cnf->lq_level > 0) {
+@@ -274,7 +296,8 @@ linking_this_2_entries(struct neighbor_e
+   list_of_2_neighbors->neighbor_2 = two_hop_neighbor;
+   list_of_2_neighbors->nbr2_nbr = neighbor;     /* XXX refcount */
+ 
+-  olsr_change_timer(list_of_2_neighbors->nbr2_list_timer, vtime, OLSR_NBR2_LIST_JITTER, OLSR_TIMER_ONESHOT);
++  olsr_set_timer(&list_of_2_neighbors->nbr2_list_timer, vtime, OLSR_NBR2_LIST_JITTER, OLSR_TIMER_ONESHOT,
++                 &olsr_expire_nbr2_list, list_of_2_neighbors, NULL);
+ 
+   /* Queue */
+   neighbor->neighbor_2_list.next->prev = list_of_2_neighbors;

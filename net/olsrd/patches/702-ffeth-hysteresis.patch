@@ -1,0 +1,57 @@
+From 79f57c2cae9fb0cc9cde0205e4f0dcfcff917dc7 Mon Sep 17 00:00:00 2001
+From: Thomas Huehn <thomas.huehn@hs-nordhausen.de>
+Date: Sun, 27 Dec 2026 14:23:34 +0100
+Subject: [PATCH] ffeth: release the Ethernet discount below 90 percent
+
+Hold the previous decision in the hysteresis band. Propagate loss of
+the 255/255 discount even when smoothing would hide a small NLQ drop.
+
+Upstream-Status: Pending [local development, not submitted]
+---
+
+--- a/src/linux/lq_plugin_ffeth_nl80211.c
++++ b/src/linux/lq_plugin_ffeth_nl80211.c
+@@ -136,6 +136,11 @@ lq_ffeth_nl80211_handle_lqchange(void) {
+       lq->lq.valueLq, lq->lq.valueNlq);
+ #endif
+ 
++    /* Losing the Ethernet discount matters even for a one-step change. */
++    if (lq->smoothed_lq.valueLq == 255 && lq->smoothed_lq.valueNlq == 255 &&
++        (lq->lq.valueLq != 255 || lq->lq.valueNlq != 255)) {
++      relevant = true;
++    }
+     if (lq->smoothed_lq.valueLq < lq->lq.valueLq) {
+       if (lq->lq.valueLq >= 254 || lq->lq.valueLq - lq->smoothed_lq.valueLq > lq->smoothed_lq.valueLq/10) {
+         relevant = true;
+@@ -282,7 +287,7 @@ lq_ffeth_nl80211_timer(void __attribute_
+       if (tlq->lq.valueLq > (uint8_t)(0.95 * 255)) {
+         tlq->perfect_eth = true;
+       }
+-      else if (tlq->lq.valueLq > (uint8_t)(0.90 * 255)) {
++      else if (tlq->lq.valueLq <= (uint8_t)(0.90 * 255)) {
+         tlq->perfect_eth = false;
+       }
+ 
+--- a/src/lq_plugin_default_ffeth.c
++++ b/src/lq_plugin_default_ffeth.c
+@@ -121,6 +121,11 @@ default_lq_ffeth_handle_lqchange(void) {
+     bool relevant = false;
+     lq = (struct default_lq_ffeth_hello *)link->linkquality;
+ 
++    /* Losing the Ethernet discount matters even for a one-step change. */
++    if (lq->smoothed_lq.valueLq == 255 && lq->smoothed_lq.valueNlq == 255 &&
++        (lq->lq.valueLq != 255 || lq->lq.valueNlq != 255)) {
++      relevant = true;
++    }
+     if (lq->smoothed_lq.valueLq < lq->lq.valueLq) {
+       if (lq->lq.valueLq >= 254 || lq->lq.valueLq - lq->smoothed_lq.valueLq > lq->smoothed_lq.valueLq/10) {
+         relevant = true;
+@@ -271,7 +276,7 @@ default_lq_ffeth_timer(void __attribute_
+       if (tlq->lq.valueLq > (uint8_t)(0.95 * 255)) {
+         tlq->perfect_eth = true;
+       }
+-      else if (tlq->lq.valueLq > (uint8_t)(0.90 * 255)) {
++      else if (tlq->lq.valueLq <= (uint8_t)(0.90 * 255)) {
+         tlq->perfect_eth = false;
+       }
+ 
