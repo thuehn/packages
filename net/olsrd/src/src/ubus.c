@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -42,9 +43,11 @@ static int olsrd_ubus_add_interface(struct ubus_context *ctx_local,
                                     const char *method, struct blob_attr *msg) {
   struct blob_attr *tb[__INTERFACE_MAX];
   struct blob_buf b = {0};
-  union olsr_ip_addr addr;
   int ret;
-  char *ifname, *lqm;
+  char *ifname;
+  struct olsr_if *tmp_ifs;
+  struct olsr_lq_mult **tail;
+  double value = 0;
 
   blobmsg_parse(interface_policy, __INTERFACE_MAX, tb, blob_data(msg),
                 blob_len(msg));
@@ -54,35 +57,37 @@ static int olsrd_ubus_add_interface(struct ubus_context *ctx_local,
 
   ifname = blobmsg_get_string(tb[INTERFACE_IFNAME]);
 
-  struct interface_olsr *tmp = if_ifwithname(ifname);
-  if (tmp != NULL) {
+  if (!*ifname || strlen(ifname) >= IFNAMSIZ)
+    return UBUS_STATUS_INVALID_ARGUMENT;
+  if (if_ifwithname(ifname))
     return UBUS_STATUS_PERMISSION_DENIED;
+
+  if (tb[INTERFACE_LQM]) {
+    const char *lqm = blobmsg_get_string(tb[INTERFACE_LQM]);
+    char *end;
+    errno = 0;
+    value = strtod(lqm, &end);
+    if (errno || end == lqm || *end || !(value >= 0 && value <= 1))
+      return UBUS_STATUS_INVALID_ARGUMENT;
   }
 
-  struct olsr_if *temp;
-  for (temp = olsr_cnf->interfaces; temp != NULL; temp = temp->next) {
-    if (strcmp(temp->name, ifname) == 0)
-      return UBUS_STATUS_PERMISSION_DENIED;
-  }
+  tmp_ifs = olsr_create_olsrif(ifname, false);
+  if (!tmp_ifs)
+    return UBUS_STATUS_PERMISSION_DENIED;
 
-  struct olsr_if *tmp_ifs = olsr_create_olsrif(ifname, false);
-  tmp_ifs->cnf =
-      olsr_malloc(sizeof(struct if_config_options), "Set default config");
   *tmp_ifs->cnf = *olsr_cnf->interface_defaults;
+  /* Each interface owns its complete list, including inherited entries. */
+  tail = &tmp_ifs->cnf->lq_mult;
+  while (*tail) {
+    struct olsr_lq_mult *copy = olsr_malloc(sizeof(*copy), "default LQ multiplier");
+    *copy = **tail;
+    *tail = copy;
+    tail = &copy->next;
+  }
 
-  if (tb[INTERFACE_LQM]) { // add interface lqm
-    lqm = blobmsg_get_string(tb[INTERFACE_LQM]);
-    memset(&addr, 0, sizeof(addr));
-
-    struct olsr_lq_mult *mult = malloc(sizeof(*mult));
-    if (mult == NULL) {
-      olsr_syslog(OLSR_LOG_ERR, "Out of memory (LQ multiplier).\n");
-      return UBUS_STATUS_UNKNOWN_ERROR;
-    }
-
-    double lqm_value = atof(lqm);
-    mult->addr = addr;
-    mult->value = (uint32_t)(lqm_value * LINK_LOSS_MULTIPLIER);
+  if (tb[INTERFACE_LQM]) {
+    struct olsr_lq_mult *mult = olsr_malloc(sizeof(*mult), "LQ multiplier");
+    mult->value = (uint32_t)(value * LINK_LOSS_MULTIPLIER);
     mult->next = tmp_ifs->cnf->lq_mult;
     tmp_ifs->cnf->lq_mult = mult;
     tmp_ifs->cnf->orig_lq_mult_cnt++;
@@ -139,6 +144,16 @@ static int olsrd_ubus_del_interface(struct ubus_context *ctx_local,
   /* only an interface that is up has something to take down */
   if (del_if->interf != NULL)
     olsr_remove_interface(del_if);
+
+  while (del_if->cnf->lq_mult) {
+    struct olsr_lq_mult *mult = del_if->cnf->lq_mult;
+    del_if->cnf->lq_mult = mult->next;
+    free(mult);
+  }
+  free(del_if->cnf);
+  free(del_if->cnfi);
+  free(del_if->name);
+  free(del_if);
 
   blob_buf_init(&b, 0);
   blobmsg_add_string(&b, "deleting", ifname);
