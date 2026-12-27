@@ -2,7 +2,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <sys/select.h>
 
 #include <libubox/blob.h>
 #include <libubox/blobmsg.h>
@@ -21,11 +20,9 @@
 #include "log.h"
 #include "olsr.h"
 #include "olsr_cfg.h"
+#include "scheduler.h"
 
 #include "ubus.h"
-
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-#define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 // Shared state maintained throughout calls to handle ubus messages.
 static struct ubus_context *shared_ctx;
@@ -185,55 +182,43 @@ static struct ubus_object olsrd_object = {
     .n_methods = ARRAY_SIZE(olsrd_methods),
 };
 
-// Registers handlers for olsrd methods in the global ubus context.
-static bool ubus_init_object() {
-  int ret;
+static void olsrd_ubus_receive(int fd __attribute__((unused)), void *data,
+                                unsigned int flags __attribute__((unused))) {
+  ubus_handle_event(data);
+}
 
-  ret = ubus_add_object(shared_ctx, &olsrd_object);
-  if (ret) {
-    olsr_syslog(OLSR_LOG_ERR, "Failed to add object: %s\n", ubus_strerror(ret));
-    return false;
+static struct timer_entry *retry_timer;
+
+static void olsrd_ubus_retry(void *data __attribute__((unused))) {
+  retry_timer = NULL;
+  olsrd_add_ubus();
+}
+
+static void olsrd_ubus_lost(struct ubus_context *ctx) {
+  remove_olsr_socket(ctx->sock.fd, olsrd_ubus_receive, NULL);
+  olsr_set_timer(&retry_timer, MSEC_PER_SEC, 0, OLSR_TIMER_ONESHOT, olsrd_ubus_retry, NULL, NULL);
+}
+
+bool olsrd_add_ubus(void) {
+  if (shared_ctx) {
+    if (ubus_reconnect(shared_ctx, NULL))
+      goto retry;
+  } else {
+    shared_ctx = ubus_connect(NULL);
+    if (!shared_ctx)
+      goto retry;
+    if (ubus_add_object(shared_ctx, &olsrd_object)) {
+      olsr_syslog(OLSR_LOG_ERR, "Failed to register olsrd on ubus\n");
+      ubus_free(shared_ctx);
+      shared_ctx = NULL;
+      return false;
+    }
+    shared_ctx->connection_lost = olsrd_ubus_lost;
   }
-
+  add_olsr_socket(shared_ctx->sock.fd, olsrd_ubus_receive, NULL, shared_ctx, SP_PR_READ);
   return true;
-}
 
-// Initializes the global ubus context, connecting to the bus to be able to
-// receive and send messages.
-static bool olsrd_ubus_init(void) {
-  if (shared_ctx)
-    return true;
-
-  shared_ctx = ubus_connect(NULL);
-  if (!shared_ctx)
-    return false;
-
-  return true;
-}
-
-void olsrd_ubus_receive(fd_set *readfds) {
-  if (!shared_ctx)
-    return;
-  if (FD_ISSET(shared_ctx->sock.fd, readfds))
-    ubus_handle_event(shared_ctx);
-}
-
-int olsrd_ubus_add_read_sock(fd_set *readfds, int maxfd) {
-  if (!shared_ctx)
-    return maxfd;
-
-  FD_SET(shared_ctx->sock.fd, readfds);
-  return MAX(maxfd, shared_ctx->sock.fd + 1);
-}
-
-bool olsrd_add_ubus() {
-  if (!olsrd_ubus_init()) {
-    olsr_syslog(OLSR_LOG_ERR, "Failed to initialize ubus!\n");
-    return false;
-  }
-  if (!ubus_init_object()) {
-    olsr_syslog(OLSR_LOG_ERR, "Failed to add objects to ubus!\n");
-    return false;
-  }
-  return true;
+retry:
+  olsr_set_timer(&retry_timer, MSEC_PER_SEC, 0, OLSR_TIMER_ONESHOT, olsrd_ubus_retry, NULL, NULL);
+  return false;
 }

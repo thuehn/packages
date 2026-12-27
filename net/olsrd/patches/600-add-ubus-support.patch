@@ -3,36 +3,11 @@ From: Nick Hainke <vincent@systemli.org>
 Date: Sat, 15 Jan 2022 08:37:37 +0100
 Subject: [PATCH] add ubus ipc integration
 
+OpenWrt-specific integration. Register ubus via the normal socket API.
+Upstream-Status: Inappropriate [OpenWrt-specific integration]
+
 ---
 
---- a/src/scheduler.c
-+++ b/src/scheduler.c
-@@ -59,6 +59,8 @@
- #include <assert.h>
- #include <time.h>
- 
-+#include "ubus.h"
-+
- #ifdef __MACH__
- #include "mach/clock_gettime.h"
- #endif
-@@ -363,6 +365,8 @@ poll_sockets(void)
-   }
-   OLSR_FOR_ALL_SOCKETS_END(entry);
- 
-+  hfd = olsrd_ubus_add_read_sock(&ibits, hfd);
-+
-   /* Running select on the FD set */
-   do {
-     n = olsr_select(hfd, fdsets & SP_PR_READ ? &ibits : NULL, fdsets & SP_PR_WRITE ? &obits : NULL, NULL, &tvp);
-@@ -395,6 +399,7 @@ poll_sockets(void)
-     }
-   }
-   OLSR_FOR_ALL_SOCKETS_END(entry);
-+  olsrd_ubus_receive(&ibits);
- }
- 
- static void
 --- a/src/main.c
 +++ b/src/main.c
 @@ -74,6 +74,8 @@
